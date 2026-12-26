@@ -285,6 +285,11 @@ void test_encode_arithmetic_instructions(void) {
     TEST_ASSERT(x86_encode_instruction(&buf, &inst10, nullptr));
     const uint8_t exp10[] = { 0x0F, 0x94, 0xC0 };
     assert_bytes_match(buf.bytes, buf.count, exp10, sizeof(exp10));
+    buf.count = 0;
+    inst10.size = 4;
+    TEST_ASSERT(x86_encode_instruction(&buf, &inst10, nullptr));
+    const uint8_t set_and_extend[] = { 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0 };
+    assert_bytes_match(buf.bytes, buf.count, set_and_extend, sizeof(set_and_extend));
 
     /* push rbp -> 55, pop rbp -> 5d */
     buf.count = 0;

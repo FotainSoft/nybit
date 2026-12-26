@@ -510,7 +510,14 @@ bool x86_encode_instruction(X86_Code_Buffer *buf, const X86_Instruction *inst, N
     case X86_OPC_SETCC: {
         uint8_t tttn = cond_to_tttn((X86_Cond)inst->cond);
         uint8_t opc[2] = { 0x0F, (uint8_t)(0x90 + tttn) };
+        if (inst->size == 4 && inst->ops[0].kind != X86_OP_REG) return false;
         encode_modrm_op(buf, opc, 2, true, 0, &inst->ops[0], 1, false);
+        /* A following Jcc still consumes the original comparison flags. */
+        if (inst->size == 4) {
+            uint8_t extend[2] = { 0x0F, 0xB6 };
+            encode_modrm_op(buf, extend, 2, false, inst->ops[0].reg.phys_reg,
+                            &inst->ops[0], 1, false);
+        }
         return true;
     }
     case X86_OPC_JMP: {
