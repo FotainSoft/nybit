@@ -100,9 +100,10 @@ void x86_frame_layout(X86_Stack_Frame *frame, const Ny_Machine_Function *mfn, Ny
 
     size_t pushes_bytes = (num_callee_saved + 1) * 8;
     if (frame->has_call || current_offset > 0) {
-        size_t total = pushes_bytes + current_offset;
+        /* CALL already pushed the return address before the prologue. */
+        size_t total = 8 + pushes_bytes + current_offset;
         size_t aligned_total = (total + 15) & ~15;
-        frame->stack_size = (uint32_t)(aligned_total - pushes_bytes);
+        frame->stack_size = (uint32_t)(aligned_total - 8 - pushes_bytes);
     } else {
         frame->stack_size = 0;
     }
