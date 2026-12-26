@@ -354,12 +354,13 @@ static void lower_instruction(X86_Block *xblk, const Ny_Machine_Function *mfn,
         if (has_def) {
             X86_Instruction setcc_inst = {
                 .opcode = X86_OPC_SETCC,
-                .size = 1,
+                .size = 4,
                 .cond = (uint8_t)cond,
                 .op_count = 1,
                 .ops = { x86_op_reg(def_r) }
             };
             x86_block_append_inst(xblk, setcc_inst);
+
         }
         break;
     }
@@ -416,6 +417,9 @@ static void lower_instruction(X86_Block *xblk, const Ny_Machine_Function *mfn,
             size_t arg_idx = i - 1;
             uint8_t sz = 8;
             if (arg_op.kind == X86_OP_REG) sz = arg_op.reg.size;
+            if (mops[i].kind == NY_MOP_KIND_MEM && mops[i].mem.stack_slot < mfn->stack_slot_count) {
+                sz = (uint8_t)mfn->stack_slots[mops[i].mem.stack_slot].size;
+            }
 
             bool is_fp = false;
             if (arg_op.kind == X86_OP_REG && arg_op.reg.phys_reg >= X86_XMM0 && arg_op.reg.phys_reg <= X86_XMM7) {
@@ -487,6 +491,18 @@ static void lower_instruction(X86_Block *xblk, const Ny_Machine_Function *mfn,
         for (size_t a = 0; a < total_args; a++) {
             if (args[a].is_mem) {
                 X86_Opcode mov_opc = args[a].is_fp ? ((args[a].sz == 4) ? X86_OPC_MOVSS : X86_OPC_MOVSD) : X86_OPC_MOV;
+                if (args[a].src.kind == X86_OP_MEM) {
+                    X86_Operand tmp = x86_op_reg(x86_reg_phys(X86_R10, args[a].sz));
+                    X86_Instruction reload = {
+                        .opcode = X86_OPC_MOV,
+                        .size = args[a].sz,
+                        .cond = X86_COND_NONE,
+                        .op_count = 2,
+                        .ops = { tmp, args[a].src }
+                    };
+                    x86_block_append_inst(xblk, reload);
+                    args[a].src = tmp;
+                }
                 X86_Instruction mov_stack_arg = {
                     .opcode = (uint16_t)mov_opc,
                     .size = args[a].sz,
@@ -746,9 +762,33 @@ static bool x86_lower_func_impl(const Ny_Target *target, const Ny_Machine_Functi
                 }
             }
 
+            /* Preserve incoming arguments before parallel moves reuse their registers. */
+            bool spilled[64] = {0};
+            for (size_t p = 0; p < num_copies; p++) {
+                Ny_Slot_ID slot = mfn->param_slots ? mfn->param_slots[p] : NY_INVALID_SLOT;
+                if (slot == NY_INVALID_SLOT || slot >= out_fn->frame.slot_count) continue;
+                spilled[p] = true;
+                X86_Reg src = copies[p].is_mem ? x86_reg_phys(X86_R11, copies[p].dst.size) : copies[p].src;
+                X86_Opcode op = copies[p].is_fp && !copies[p].is_mem
+                    ? (src.size == 4 ? X86_OPC_MOVSS : X86_OPC_MOVSD) : X86_OPC_MOV;
+                if (copies[p].is_mem) {
+                    X86_Instruction load = {
+                        .opcode = X86_OPC_MOV, .size = src.size, .cond = X86_COND_NONE, .op_count = 2,
+                        .ops = { x86_op_reg(src), x86_op_mem(copies[p].mem) }
+                    };
+                    x86_block_append_inst(xblk, load);
+                }
+                X86_Mem dst = { .base = x86_reg_phys(X86_RBP, 8), .disp = out_fn->frame.slot_offsets[slot] };
+                X86_Instruction save = {
+                    .opcode = (uint16_t)op, .size = src.size, .cond = X86_COND_NONE, .op_count = 2,
+                    .ops = { x86_op_mem(dst), x86_op_reg(src) }
+                };
+                x86_block_append_inst(xblk, save);
+            }
+
             /* Step 1: Handle memory loads directly (they cannot clobber incoming ABI registers) */
             for (size_t p = 0; p < num_copies; p++) {
-                if (copies[p].is_mem) {
+                if (!spilled[p] && copies[p].is_mem) {
                     X86_Opcode mov_opc = copies[p].is_fp ? ((copies[p].dst.size == 4) ? X86_OPC_MOVSS : X86_OPC_MOVSD) : X86_OPC_MOV;
                     X86_Instruction load_param = {
                         .opcode = (uint16_t)mov_opc,
@@ -764,7 +804,7 @@ static bool x86_lower_func_impl(const Ny_Target *target, const Ny_Machine_Functi
             /* Step 2: Safe parallel copy for register-to-register moves */
             bool done[64] = {0};
             for (size_t p = 0; p < num_copies; p++) {
-                if (copies[p].is_mem || (!copies[p].dst.is_virtual && copies[p].dst.phys_reg == copies[p].src.phys_reg)) {
+                if (spilled[p] || copies[p].is_mem || (!copies[p].dst.is_virtual && copies[p].dst.phys_reg == copies[p].src.phys_reg)) {
                     done[p] = true;
                 }
             }

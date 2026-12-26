@@ -107,6 +107,7 @@ bool x86_regalloc_run_impl(Ny_Machine_Function *fn, Ny_Target_ABI abi, Ny_RegAll
     uint64_t *live_in = (uint64_t *)ny_alloc_zero(total_words * sizeof(uint64_t));
     uint64_t *live_out = (uint64_t *)ny_alloc_zero(total_words * sizeof(uint64_t));
 
+    bool uses_idiv = false;
     size_t call_capacity = 16;
     size_t call_count = 0;
     uint32_t *call_sites = (uint32_t *)ny_alloc(call_capacity * sizeof(uint32_t));
@@ -117,6 +118,7 @@ bool x86_regalloc_run_impl(Ny_Machine_Function *fn, Ny_Target_ABI abi, Ny_RegAll
         Ny_Inst_ID curr = blk->first_inst;
         while (curr != NY_INVALID_INST) {
             Ny_Machine_Instruction *inst = &fn->instructions[curr];
+            if (inst->opcode == NY_MOPC_IDIV || inst->opcode == NY_MOPC_IREM) uses_idiv = true;
             if (inst->opcode == NY_MOPC_CALL) {
                 if (call_count >= call_capacity) {
                     size_t new_cap = call_capacity * 2;
@@ -247,7 +249,9 @@ bool x86_regalloc_run_impl(Ny_Machine_Function *fn, Ny_Target_ABI abi, Ny_RegAll
     for (size_t c = 0; c < call_count; c++) {
         uint32_t call_idx = call_sites[c];
         for (size_t v = 0; v < v_count; v++) {
-            if (intervals[v].start_idx < call_idx && intervals[v].end_idx > call_idx) {
+            /* Entry arguments are live before instruction zero, unlike its result. */
+            bool incoming = call_idx == 0 && bitset_test(live_in, words, 0, v);
+            if ((incoming || intervals[v].start_idx < call_idx) && intervals[v].end_idx > call_idx) {
                 intervals[v].crosses_call = true;
             }
         }
@@ -328,6 +332,8 @@ bool x86_regalloc_run_impl(Ny_Machine_Function *fn, Ny_Target_ABI abi, Ny_RegAll
             }
         } else {
             for (size_t c = 0; c < caller_saved_count; c++) {
+                /* CDQ and IDIV clobber the accumulator pair before the divisor is read. */
+                if (uses_idiv && (caller_saved[c] == X86_RAX || caller_saved[c] == X86_RDX)) continue;
                 if (is_reg_available(free_mask, caller_saved[c])) {
                     chosen_reg = caller_saved[c];
                     break;
@@ -423,6 +429,15 @@ bool x86_regalloc_run_impl(Ny_Machine_Function *fn, Ny_Target_ABI abi, Ny_RegAll
                     uint32_t v = ops[op_i].reg.id;
                     if (intervals[v].is_spilled) {
                         bool is_fp = (intervals[v].reg_class == NY_REG_CLASS_FP32 || intervals[v].reg_class == NY_REG_CLASS_FP64);
+                        /* A call may consume more spills than the two scratch registers.
+                           Keep each integer source distinct until the ABI parallel copy. */
+                        if (fn->instructions[curr].opcode == NY_MOPC_CALL && op_i > 0 && !is_fp) {
+                            ops[op_i] = (Ny_Machine_Operand){
+                                .kind = NY_MOP_KIND_MEM,
+                                .mem = {.stack_slot = intervals[v].stack_slot}
+                            };
+                            continue;
+                        }
                         X86_Phys_Reg scratch_phys;
                         if (is_fp) {
                             scratch_phys = (fp_spill_idx == 0) ? X86_XMM7 : ((fp_spill_idx == 1) ? X86_XMM6 : X86_XMM5);
@@ -512,6 +527,7 @@ bool x86_regalloc_run_impl(Ny_Machine_Function *fn, Ny_Target_ABI abi, Ny_RegAll
             if (intervals[v].is_spilled) {
                 bool is_fp = (intervals[v].reg_class == NY_REG_CLASS_FP32 || intervals[v].reg_class == NY_REG_CLASS_FP64);
                 X86_Phys_Reg scratch_phys = is_fp ? X86_XMM7 : X86_R11;
+                fn->param_slots[p] = intervals[v].stack_slot;
                 fn->param_regs[p] = ny_mreg_preg(scratch_phys, (Ny_Reg_Class)intervals[v].reg_class);
             } else {
                 fn->param_regs[p] = ny_mreg_preg(intervals[v].assigned_phys, (Ny_Reg_Class)intervals[v].reg_class);

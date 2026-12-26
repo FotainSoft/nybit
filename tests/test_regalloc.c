@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Le Hung Quang Minh (furimeo)
 #include "test_framework.h"
 #include "nybit/regalloc.h"
@@ -158,6 +158,45 @@ void test_regalloc_loops(void) {
     ny_mmod_destroy(&mmod);
 }
 
+void test_regalloc_spilled_call_args(void) {
+    const Ny_Target_ABI abis[] = {NY_ABI_WINDOWS_X64, NY_ABI_SYSV_AMD64};
+    for (size_t abi = 0; abi < 2; abi++) {
+        Ny_Machine_Module mod;
+        ny_mmod_init(&mod, ny_str("call_pressure"));
+        Ny_Machine_Function *fn = ny_mmod_create_function(&mod, ny_str("caller"), NY_TYPE_I32, NY_CC_DEFAULT);
+        Ny_Block_ID entry = ny_mfunc_create_block(fn, ny_str("entry"));
+        Ny_Machine_Operand args[25] = {ny_mop_symbol(ny_str("callee"), 1)};
+        for (int i = 1; i <= 24; i++) {
+            Ny_Machine_Reg reg = ny_mfunc_create_vreg(fn, NY_REG_CLASS_GPR32);
+            Ny_Machine_Operand imm = ny_mop_imm_int(i);
+            ny_mfunc_append_inst(fn, entry, NY_MOPC_COPY, reg, &imm, 1, 0);
+            args[i] = ny_mop_reg(reg);
+        }
+        Ny_Machine_Reg ret = ny_mfunc_create_vreg(fn, NY_REG_CLASS_GPR32);
+        ny_mfunc_append_inst(fn, entry, NY_MOPC_CALL, ret, args, 25, NY_MINST_FLAG_CALL);
+        Ny_Inst_ID call = fn->blocks[entry].last_inst;
+        Ny_Machine_Operand value = ny_mop_reg(ret);
+        ny_mfunc_append_inst(fn, entry, NY_MOPC_RET, (Ny_Machine_Reg){0}, &value, 1, NY_MINST_FLAG_TERMINATOR);
+        Ny_RegAlloc_Result allocation;
+        TEST_ASSERT(ny_regalloc_run(fn, abis[abi], &allocation, nullptr));
+        TEST_ASSERT(allocation.spilled_count >= 3);
+        const Ny_Machine_Operand *ops = ny_mfunc_get_operands(fn, &fn->instructions[call]);
+        size_t slots = 0;
+        for (int i = 1; i <= 24; i++) {
+            if (ops[i].kind != NY_MOP_KIND_MEM) continue;
+            Ny_Slot_ID slot = ops[i].mem.stack_slot;
+            TEST_ASSERT(slot < fn->stack_slot_count);
+            TEST_ASSERT_EQ(fn->stack_slots[slot].size, 4);
+            for (int j = 1; j < i; j++) {
+                TEST_ASSERT(ops[j].kind != NY_MOP_KIND_MEM || ops[j].mem.stack_slot != slot);
+            }
+            slots++;
+        }
+        TEST_ASSERT(slots >= 3);
+        ny_mmod_destroy(&mod);
+    }
+}
+
 void test_regalloc_calls_and_callee_saved(void) {
     Ny_Machine_Module mmod;
     ny_mmod_init(&mmod, ny_str("test_ra_call_mod"));
@@ -192,6 +231,19 @@ void test_regalloc_calls_and_callee_saved(void) {
     TEST_ASSERT(valid);
     TEST_ASSERT_EQ(val_diags.count, 0);
     ny_diagnostic_list_destroy(&val_diags);
+
+    Ny_Machine_Function *early = ny_mmod_create_function(&mmod, ny_str("first_call"), NY_TYPE_I64, NY_CC_DEFAULT);
+    Ny_Block_ID first = ny_mfunc_create_block(early, ny_str("entry"));
+    Ny_Machine_Reg input = ny_mfunc_create_vreg(early, NY_REG_CLASS_GPR64);
+    ny_mfunc_add_param(early, input);
+    Ny_Machine_Reg ignored = ny_mfunc_create_vreg(early, NY_REG_CLASS_GPR64);
+    Ny_Machine_Operand helper = ny_mop_symbol(ny_str("helper"), 1);
+    ny_mfunc_append_inst(early, first, NY_MOPC_CALL, ignored, &helper, 1, NY_MINST_FLAG_CALL);
+    Ny_Machine_Operand result = ny_mop_reg(input);
+    ny_mfunc_append_inst(early, first, NY_MOPC_RET, (Ny_Machine_Reg){0}, &result, 1, NY_MINST_FLAG_TERMINATOR);
+    Ny_RegAlloc_Result allocation;
+    TEST_ASSERT(ny_regalloc_run(early, NY_ABI_SYSV_AMD64, &allocation, nullptr));
+    TEST_ASSERT(allocation.used_callee_saved_mask != 0 || allocation.spilled_count > 0);
 
     ny_mmod_destroy(&mmod);
 }

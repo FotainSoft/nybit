@@ -58,6 +58,7 @@ void test_aggregate_abi_classification(void);
 void test_regalloc_arithmetic_no_spill(void);
 void test_regalloc_high_pressure_and_spill(void);
 void test_regalloc_loops(void);
+void test_regalloc_spilled_call_args(void);
 void test_regalloc_calls_and_callee_saved(void);
 void test_regalloc_abi_sysv_vs_win64(void);
 void test_regalloc_validation_pass(void);
@@ -334,6 +335,7 @@ int main(void) {
     RUN_TEST(test_regalloc_arithmetic_no_spill);
     RUN_TEST(test_regalloc_high_pressure_and_spill);
     RUN_TEST(test_regalloc_loops);
+    RUN_TEST(test_regalloc_spilled_call_args);
     RUN_TEST(test_regalloc_calls_and_callee_saved);
     RUN_TEST(test_regalloc_abi_sysv_vs_win64);
     RUN_TEST(test_regalloc_validation_pass);
