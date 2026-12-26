@@ -4,6 +4,7 @@
 #include "nybit/object.h"
 #include "nybit/target.h"
 #include "nybit/target_x86_64.h"
+#include <nylink/nylink.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,17 @@
 #include <direct.h>
 #include <windows.h>
 #define mkdir_compat(dir) _mkdir(dir)
+
+/* These test images have no CRT. Returning from the entry thread can leave
+   the loader's other threads running, so terminate with the actual DLL result. */
+static bool write_kernel_import(const char *path) {
+    Nylink_Context *ctx = nylink_context_create();
+    if (!ctx) return false;
+    bool ok = nylink_add_export(ctx, "ExitProcess") &&
+              nylink_write_pe_implib(ctx, path, "KERNEL32.dll");
+    nylink_context_destroy(ctx);
+    return ok;
+}
 
 static int run_exe_in_dir(const char *dir, const char *exe) {
     char abs_dir[MAX_PATH];
@@ -33,13 +45,19 @@ static int run_exe_in_dir(const char *dir, const char *exe) {
             continue;
         }
 
-        WaitForSingleObject(pi.hProcess, 5000);
-        DWORD exit_code = 0;
-        GetExitCodeProcess(pi.hProcess, &exit_code);
+        DWORD wait = WaitForSingleObject(pi.hProcess, 60000);
+        DWORD exit_code = 1;
+        if (wait != WAIT_OBJECT_0) {
+            fprintf(stderr, "%s: process wait failed (%lu)\n", exe_path, (unsigned long)wait);
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        } else if (!GetExitCodeProcess(pi.hProcess, &exit_code)) {
+            fprintf(stderr, "%s: could not read process status\n", exe_path);
+        }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
 
-        if ((int)exit_code == 42) return 42;
+        return (int)exit_code;
     }
     return 0;
 }
@@ -640,14 +658,18 @@ void test_cli_link_pe_dll_e2e(void) {
     TEST_ASSERT(f_lib != nullptr);
     fclose(f_lib);
 
-    const char *main_c = "extern int foo(void);\nint entry(void) { return foo(); }\n";
+    TEST_ASSERT(write_kernel_import("bin/pe_e2e/kernel.lib"));
+    const char *main_c = "extern int foo(void);\n"
+                         "__declspec(dllimport) void ExitProcess(unsigned);\n"
+                         "void entry(void) { ExitProcess(foo()); }\n";
     write_file("bin/pe_e2e/main.c", (const uint8_t *)main_c, strlen(main_c));
 
     snprintf(comp_cmd, sizeof(comp_cmd), "%s -c bin/pe_e2e/main.c -o bin/pe_e2e/main.obj", cc);
     int ret_comp_main = system(comp_cmd);
     TEST_ASSERT_EQ(ret_comp_main, 0);
 
-    int ret_link_app = system("bin\\nybit.exe link --target=pe-x86-64 --entry=entry bin/pe_e2e/main.obj bin/pe_e2e/foo.lib -o bin/pe_e2e/app.exe");
+    int ret_link_app = system("bin\\nybit.exe link --target=pe-x86-64 --entry=entry bin/pe_e2e/main.obj bin/pe_e2e/foo.lib bin/pe_e2e/kernel.lib -o bin/pe_e2e/app.exe");
+    remove("bin/pe_e2e/kernel.lib");
     TEST_ASSERT_EQ(ret_link_app, 0);
 
     int app_ret = run_exe_in_dir("bin\\pe_e2e", "app.exe");
@@ -687,14 +709,18 @@ void test_cli_link_pe_data_e2e(void) {
     int ret_link_dll = system("bin\\nybit.exe link --target=pe-x86-64 --shared bin/pe_data_e2e/dval.obj --export=value -o bin/pe_data_e2e/dval.dll");
     TEST_ASSERT_EQ(ret_link_dll, 0);
 
-    const char *main_c = "extern __declspec(dllimport) int value;\nint entry(void) { return value; }\n";
+    TEST_ASSERT(write_kernel_import("bin/pe_data_e2e/kernel.lib"));
+    const char *main_c = "extern __declspec(dllimport) int value;\n"
+                         "__declspec(dllimport) void ExitProcess(unsigned);\n"
+                         "void entry(void) { ExitProcess(value); }\n";
     write_file("bin/pe_data_e2e/main.c", (const uint8_t *)main_c, strlen(main_c));
 
     snprintf(comp_cmd2, sizeof(comp_cmd2), "%s -c bin/pe_data_e2e/main.c -o bin/pe_data_e2e/main.obj", cc2);
     int ret_comp_main = system(comp_cmd2);
     TEST_ASSERT_EQ(ret_comp_main, 0);
 
-    int ret_link_app = system("bin\\nybit.exe link --target=pe-x86-64 --entry=entry bin/pe_data_e2e/main.obj bin/pe_data_e2e/dval.lib -o bin/pe_data_e2e/app.exe");
+    int ret_link_app = system("bin\\nybit.exe link --target=pe-x86-64 --entry=entry bin/pe_data_e2e/main.obj bin/pe_data_e2e/dval.lib bin/pe_data_e2e/kernel.lib -o bin/pe_data_e2e/app.exe");
+    remove("bin/pe_data_e2e/kernel.lib");
     TEST_ASSERT_EQ(ret_link_app, 0);
 
     int app_ret = run_exe_in_dir("bin\\pe_data_e2e", "app.exe");
